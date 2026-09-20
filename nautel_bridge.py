@@ -458,6 +458,7 @@ class LiveSource(DataSink):
         self.writer = None
         self.subscribed = set()
         self.session_ack = None
+        self.control = None
 
     async def run(self):
         reader, self.writer = await asyncio.open_connection(self.host, self.port)
@@ -482,7 +483,25 @@ class LiveSource(DataSink):
                 if msg_type == MSG_DATA:
                     self.handle(payload)
                 else:
-                    self._handle_session(msg_type, payload)
+                    self._route_frame(msg_type, payload)
+
+    def send_frame(self, frame):
+        """Write one already-encoded frame. Only Control (validated) calls this.
+
+        write() buffers; the running read loop drains on its next await. Raises
+        if there is no live connection.
+        """
+        if self.writer is None:
+            raise RuntimeError("no live connection")
+        self.writer.write(frame)
+
+    def _route_frame(self, msg_type, payload):
+        """Non-DATA frames: session handshake, plus the 0x0C SET-ack."""
+        if msg_type == MSG_SETACK:
+            if self.control is not None and len(payload) >= 4:
+                self.control.note_ack(struct.unpack_from("<I", payload, 0)[0])
+            return
+        self._handle_session(msg_type, payload)
 
     def _handle_session(self, msg_type, payload):
         """Report handshake progress.
