@@ -8,6 +8,8 @@ import datetime
 import json
 import struct
 import sys
+import time
+import uuid
 
 from nautel_bridge import encode, MSG_SET, MSG_MAINT
 
@@ -84,3 +86,125 @@ class AuditLog:
                 fh.flush()
         if self.echo:
             print("AUDIT " + line, file=sys.stderr)
+
+
+class Control:
+    """Server-side write gate: allowlist + dry-run + confirm + audit (spec §5.1)."""
+
+    def __init__(self, spec, send, notify, audit, allowlist=ALLOWLIST,
+                 dry_run=True, expiry=30.0, clock=time.monotonic):
+        self.spec = spec
+        self._send = send
+        self._notify = notify
+        self._audit = audit
+        self.allowlist = allowlist
+        self.dry_run = dry_run
+        self.expiry = expiry
+        self._clock = clock
+        self._pending_prepared = {}   # request_id -> prepared dict + meta
+        self._pending_confirm = {}    # request_id -> {channel_id, readback_key, ...}
+
+    # ---- status / dry-run -------------------------------------------------
+    def status(self):
+        return {
+            "op": "control_status", "enabled": True, "dry_run": self.dry_run,
+            "actions": [{"key": k, "label": v["label"], "risk": v["risk_class"]}
+                        for k, v in self.allowlist.items() if v["kind"] == "action"],
+            "scalars": [{"key": k, "label": v["label"], "risk": v["risk_class"],
+                         "min": v["min"], "max": v["max"]}
+                        for k, v in self.allowlist.items() if v["kind"] == "scalar"],
+            "authenticated": False,
+            "note": "login does not gate writes; this client is the only safety layer",
+        }
+
+    def set_dry_run(self, value):
+        self.dry_run = bool(value)
+        self._audit.write({"event": "set_dry_run", "dry_run": self.dry_run})
+        return self.status()
+
+    # ---- prepare ----------------------------------------------------------
+    def _reject(self, reason, **extra):
+        self._audit.write({"event": "reject", "reason": reason, **extra})
+        return {"error": reason, **extra}
+
+    def prepare(self, req):
+        key = req.get("action") or req.get("target")
+        entry = self.allowlist.get(key)
+        if entry is None:
+            return {"op": "prepared", **self._reject("not_allowlisted", key=key)}
+        if entry["kind"] == "action":
+            frame = build_action_frame(entry["msg_type"], entry["action_byte"])
+            decoded, channel_id, readback_key = entry["label"], None, None
+        else:
+            spec_entry = self.spec.by_id.get(entry["channel_id"])
+            if spec_entry is None:
+                return {"op": "prepared",
+                        **self._reject("unknown_channel", key=key)}
+            value = req.get("value")
+            if value is None or not (entry["min"] <= value <= entry["max"]):
+                return {"op": "prepared",
+                        **self._reject("out_of_range", key=key, value=value)}
+            try:
+                vb = encode_scalar_value(value, spec_entry["scale"],
+                                         spec_entry["signed"], entry["valuelen"])
+            except ValueError as exc:
+                return {"op": "prepared",
+                        **self._reject("encode_failed", key=key, detail=str(exc))}
+            frame = build_set_frame(entry["channel_id"], vb)
+            decoded = f"{entry['label']} = {value}"
+            channel_id, readback_key = entry["channel_id"], entry["readback_key"]
+
+        request_id = uuid.uuid4().hex
+        token = entry["confirm_token"] if entry["risk_class"] == RISK_HIGH \
+            else request_id
+        prepared = {
+            "op": "prepared", "request_id": request_id, "kind": entry["kind"],
+            "label": entry["label"], "decoded": decoded,
+            "frame_hex": frame.hex(), "risk": entry["risk_class"],
+            "dry_run": self.dry_run, "expires_in": self.expiry,
+            "confirmable": entry["confirmable"],
+        }
+        self._pending_prepared[request_id] = {
+            "frame": frame, "token": token, "channel_id": channel_id,
+            "readback_key": readback_key, "confirmable": entry["confirmable"],
+            "expires_at": self._clock() + self.expiry, "key": key,
+        }
+        self._audit.write({"event": "prepare", "request_id": request_id,
+                           "key": key, "frame_hex": frame.hex(),
+                           "dry_run": self.dry_run})
+        return prepared
+
+    # ---- commit -----------------------------------------------------------
+    def commit(self, request_id, token):
+        meta = self._pending_prepared.pop(request_id, None)   # single-use
+        if meta is None:
+            return {"op": "commit_result",
+                    **self._reject("unknown_request", request_id=request_id)}
+        if self._clock() > meta["expires_at"]:
+            return {"op": "commit_result",
+                    **self._reject("expired", request_id=request_id)}
+        if token != meta["token"]:
+            return {"op": "commit_result",
+                    **self._reject("bad_token", request_id=request_id)}
+
+        if self.dry_run:
+            self._audit.write({"event": "dry_run_commit", "request_id": request_id,
+                               "key": meta["key"], "frame_hex": meta["frame"].hex()})
+            return {"op": "commit_result", "request_id": request_id,
+                    "dry_run": True, "committed": False,
+                    "frame_hex": meta["frame"].hex(), "awaiting_confirmation": False}
+
+        # Live: audit BEFORE the send so a crash mid-send still records intent.
+        self._audit.write({"event": "send", "request_id": request_id,
+                           "key": meta["key"], "frame_hex": meta["frame"].hex()})
+        if meta["confirmable"]:
+            self.register_pending(request_id, meta["channel_id"],
+                                  meta["readback_key"])
+        self._send(meta["frame"])
+        return {"op": "commit_result", "request_id": request_id, "dry_run": False,
+                "committed": True, "frame_hex": meta["frame"].hex(),
+                "awaiting_confirmation": bool(meta["confirmable"])}
+
+    # register_pending / note_ack / note_value / expire are added in Task 5.
+    def register_pending(self, request_id, channel_id, readback_key):
+        pass  # replaced in Task 5
