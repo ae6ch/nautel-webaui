@@ -721,6 +721,7 @@ class Server:
         self.spec = spec
         self.source = None
         self.clients = set()
+        self.control = None
 
     def _push(self, obj):
         if not self.clients:
@@ -734,6 +735,26 @@ class Server:
 
     def broadcast(self, key, ts, value):
         self._push({"k": key, "t": ts, "v": value})
+        if self.control is not None:
+            self.control.note_value(key, value)
+
+    def push_control(self, obj):
+        self._push(obj)
+
+    def handle_control_op(self, request):
+        op = request.get("op")
+        if op not in ("control_status", "prepare", "commit", "set_dry_run"):
+            return None
+        if self.control is None:
+            return {"op": op, "error": "control_disabled"}
+        if op == "control_status":
+            return self.control.status()
+        if op == "prepare":
+            return self.control.prepare(request)
+        if op == "commit":
+            return self.control.commit(request.get("request_id"),
+                                       request.get("token"))
+        return self.control.set_dry_run(request.get("value"))
 
     def broadcast_array(self, key, payload):
         self._push({"k": key, "a": payload["values"], "m": payload["meta"]})
@@ -802,6 +823,11 @@ class Server:
                     continue
                 if request.get("op") == "subscribe":
                     await self.source.subscribe(request.get("keys", []))
+                    continue
+                result = self.handle_control_op(request)
+                if result is not None:
+                    writer.write(ws_text(json.dumps(result)))
+                    await writer.drain()
         except (ConnectionResetError, asyncio.IncompleteReadError):
             pass
         finally:
@@ -884,10 +910,18 @@ async def main():
     ap.add_argument("--probe", action="store_true",
                     help="run the handshake against --host, report the result, exit")
     ap.add_argument("--probe-seconds", type=float, default=8.0)
+    ap.add_argument("--enable-control", action="store_true",
+                    help="enable the guarded write path (live mode only; "
+                         "dry-run by default). Never use against an on-air unit.")
+    ap.add_argument("--audit-log", default=os.path.join(HERE, "control-audit.jsonl"),
+                    help="append-only JSONL audit of every write attempt")
     args = ap.parse_args()
 
     if not (args.host or args.replay or args.demo):
         ap.error("need --host, --replay or --demo")
+
+    if args.enable_control and (args.demo or args.replay):
+        ap.error("--enable-control cannot be combined with --demo/--replay")
 
     if args.probe:
         if not args.host:
@@ -912,10 +946,30 @@ async def main():
         server.source = LiveSource(args.host, args.port, args.user, args.password,
                                    spec, server.broadcast, server.broadcast_array,
                                    server.broadcast_text)
+        if args.enable_control:
+            from nautel_control import Control, AuditLog
+            live = server.source
+            audit = AuditLog(args.audit_log)
+            server.control = Control(spec, live.send_frame,
+                                     server.push_control, audit)
+            live.control = server.control
+            print("\n*** CONTROL ENABLED ***  dry-run=ON  "
+                  f"allowlist={list(server.control.allowlist)}\n"
+                  "    Writes go to a REAL transmitter. Login does NOT gate "
+                  "writes — this client is the only safety layer.\n"
+                  "    Validate on a SPARE unit only; never on-air.\n",
+                  file=sys.stderr)
 
     http = await asyncio.start_server(server.handle, "127.0.0.1", args.listen)
     print(f"open http://localhost:{args.listen}/", file=sys.stderr)
-    await asyncio.gather(http.serve_forever(), server.source.run())
+    tasks = [http.serve_forever(), server.source.run()]
+    if server.control is not None:
+        async def _expire_loop():
+            while True:
+                await asyncio.sleep(1.0)
+                server.control.expire()
+        tasks.append(_expire_loop())
+    await asyncio.gather(*tasks)
 
 
 if __name__ == "__main__":
