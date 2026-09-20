@@ -137,13 +137,17 @@ class Control:
         if entry["kind"] == "action":
             frame = build_action_frame(entry["msg_type"], entry["action_byte"])
             decoded, channel_id, readback_key = entry["label"], None, None
+            value = None
         else:
             spec_entry = self.spec.by_id.get(entry["channel_id"])
             if spec_entry is None:
                 return {"op": "prepared",
                         **self._reject("unknown_channel", key=key)}
             value = req.get("value")
-            if value is None or not (entry["min"] <= value <= entry["max"]):
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return {"op": "prepared",
+                        **self._reject("bad_value", key=key, value=value)}
+            if not (entry["min"] <= value <= entry["max"]):
                 return {"op": "prepared",
                         **self._reject("out_of_range", key=key, value=value)}
             try:
@@ -170,6 +174,7 @@ class Control:
             "frame": frame, "token": token, "channel_id": channel_id,
             "readback_key": readback_key, "confirmable": entry["confirmable"],
             "expires_at": self._clock() + self.expiry, "key": key,
+            "value": value,
         }
         self._audit.write({"event": "prepare", "request_id": request_id,
                            "key": key, "frame_hex": frame.hex(),
@@ -201,17 +206,17 @@ class Control:
                            "key": meta["key"], "frame_hex": meta["frame"].hex()})
         if meta["confirmable"]:
             self.register_pending(request_id, meta["channel_id"],
-                                  meta["readback_key"])
+                                  meta["readback_key"], meta.get("value"))
         self._send(meta["frame"])
         return {"op": "commit_result", "request_id": request_id, "dry_run": False,
                 "committed": True, "frame_hex": meta["frame"].hex(),
                 "awaiting_confirmation": bool(meta["confirmable"])}
 
     # ---- confirmation watcher (0x0C receipt + read-back) -------------------
-    def register_pending(self, request_id, channel_id, readback_key):
+    def register_pending(self, request_id, channel_id, readback_key, expected=None):
         self._pending_confirm[request_id] = {
             "channel_id": channel_id, "readback_key": readback_key,
-            "acked": False, "sent_at": self._clock(),
+            "expected": expected, "acked": False, "sent_at": self._clock(),
         }
 
     def _emit(self, request_id, state, detail):
@@ -221,6 +226,7 @@ class Control:
                       "state": state, "detail": detail})
 
     def note_ack(self, channel_id):
+        # oldest un-acked match wins (dict preserves insertion order on Python 3.7+)
         for rid, p in self._pending_confirm.items():
             if p["channel_id"] == channel_id and not p["acked"]:
                 p["acked"] = True
@@ -229,10 +235,23 @@ class Control:
 
     def note_value(self, key, value):
         for rid, p in list(self._pending_confirm.items()):
-            if p["readback_key"] == key:
-                del self._pending_confirm[rid]
-                self._emit(rid, "applied", f"read-back {key}={value}")
-                return
+            if p["readback_key"] != key:
+                continue
+            expected = p.get("expected")
+            if expected is not None and not self._value_matches(
+                    p["channel_id"], value, expected):
+                continue  # stale or non-matching sample; keep waiting for the applied value
+            del self._pending_confirm[rid]
+            self._emit(rid, "applied", f"read-back {key}={value}")
+            return
+
+    def _value_matches(self, channel_id, value, expected):
+        entry = self.spec.by_id.get(channel_id) if channel_id is not None else None
+        tol = abs(entry["scale"]) if entry and entry.get("scale") else 0.0
+        try:
+            return abs(value - expected) <= tol
+        except TypeError:
+            return value == expected
 
     def expire(self, now=None):
         now = self._clock() if now is None else now

@@ -66,3 +66,13 @@ class TestWatcher(unittest.TestCase):
         ctl.note_ack(0xDEADBEEF)
         self.assertNotIn("received",
                          [n["state"] for n in rec.notes if n["op"] == "confirmation"])
+
+    def test_stale_or_wrong_value_readback_does_not_apply(self):
+        ctl, rec, t, rid = armed()
+        ctl.note_ack(CID)
+        ctl.note_value(RBK, 0)     # stale/old value, differs by >tolerance
+        self.assertNotIn("applied",
+                         [n["state"] for n in rec.notes if n["op"] == "confirmation"])
+        ctl.note_value(RBK, 10)    # matches commanded value -> applied
+        self.assertIn("applied",
+                      [n["state"] for n in rec.notes if n["op"] == "confirmation"])

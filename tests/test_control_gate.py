@@ -54,6 +54,11 @@ class TestPrepare(unittest.TestCase):
         out = ctl.prepare({"target": "ex", "value": 999999})
         self.assertIn("error", out)
 
+    def test_non_numeric_value_rejected(self):
+        ctl, rec = make()
+        out = ctl.prepare({"target": "ex", "value": "x"})
+        self.assertIn("error", out)
+
     def test_prepare_action_returns_server_computed_frame(self):
         ctl, rec = make()
         out = ctl.prepare({"action": "reboot_aui"})

@@ -493,6 +493,8 @@ class LiveSource(DataSink):
         """
         if self.writer is None:
             raise RuntimeError("no live connection")
+        # No explicit drain here: write() buffers and the read loop's next
+        # await flushes it, so an extra drain would just add a redundant await.
         self.writer.write(frame)
 
     def _route_frame(self, msg_type, payload):
