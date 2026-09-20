@@ -157,7 +157,10 @@
   }
   #control-banner {
     padding: 6px 12px; border-radius: 8px; font-weight: 600; font-size: 12px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
   }
+  #control-banner label { display: inline-flex; align-items: center; gap: 6px;
+    font-weight: 500; cursor: pointer; }
   #control-banner.ok { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
   #control-banner.danger { background: color-mix(in srgb, var(--bad) 20%, transparent); color: var(--bad); }
   #control-actions, #control-scalars { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -657,11 +660,22 @@ function handleControlMessage(m) {
 
 function renderBanner(m) {
   const b = document.getElementById("control-banner");
-  b.textContent = controlDryRun
+  b.replaceChildren();
+  const status = document.createElement("span");
+  status.textContent = controlDryRun
     ? "DRY-RUN: no frames are sent"
     : "LIVE WRITES — " + (m.note || "");
+  b.appendChild(status);
   b.className = controlDryRun ? "ok" : "danger";
-  // (add a checkbox that calls sendOp({op:"set_dry_run", value:<checked?false:true>}))
+  // dry-run toggle (checked = dry-run ON = safe; unchecking arms live writes)
+  const toggle = document.createElement("label");
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.checked = controlDryRun;
+  cb.onchange = () => sendOp({op: "set_dry_run", value: cb.checked});
+  toggle.appendChild(cb);
+  toggle.appendChild(document.createTextNode(" Dry-run (no frames sent)"));
+  b.appendChild(toggle);
 }
 
 function renderActions(actions) {
@@ -718,8 +732,10 @@ document.getElementById("control-confirm").onclick = () => {
           token: document.getElementById("control-token").value});
   document.getElementById("control-modal").hidden = true;
 };
-document.getElementById("control-cancel").onclick = () =>
+document.getElementById("control-cancel").onclick = () => {
   document.getElementById("control-modal").hidden = true;
+  pendingPrepared = null;
+};
 
 function armFire(m) {
   clearTimeout(armTimer);
