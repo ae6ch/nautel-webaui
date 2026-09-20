@@ -61,6 +61,7 @@ Server → client:
 | Type | Name | Notes |
 |------|------|-------|
 | `0x0B` | DATA | channel values, see below |
+| `0x0C` | SETACK | one 4-byte frame per accepted SET, payload = the written channelID (u32le) — see [Write commands](#write-commands) |
 | `0x0D` | SUBSCRIPTION | echoes the whole cumulative subscription set |
 | `0x0F` | HELLO_ACK | |
 | `0x14` | USER | account listing and login reply |
@@ -172,6 +173,28 @@ FF 02 00 00 00 12 02 FE      (type 0x12, single action byte 0x02)
 `0x02` is the "Reboot AUI" action. The sibling actions `REBOOT_ACTIVE_EXCITER` and
 `REBOOT_STANDBY_EXCITER` exist in the SWF as label keys but their action codes are unconfirmed —
 a capture of those buttons (or ABC disassembly) would map the enum.
+
+### Write acknowledgement (`0x0C`)
+
+A SET is acknowledged by a dedicated server frame, type `0x0C`, whose 4-byte
+payload is the written channel ID little-endian (a write to `0x040b0026` is
+acked by `26 00 0b 04`). In the settings capture this was exactly 1:1 — 26 SETs,
+26 acks, per-channel counts matching, including the 266/437-byte preset blobs.
+Fresh DATA for the written channel follows the ack, so there are two distinct
+signals: the `0x0C` ack means *received*, and the subsequent DATA value means
+*applied*.
+
+Caveats, because every write in the capture succeeded:
+
+- There is **no example of a rejected write**, so `0x0C` is confirmed only as a
+  positive receipt. Absence of a `0x0C` within a timeout must be treated as
+  **unconfirmed, not rejected** — the error/negative shape is unknown.
+- `0x0C` = received ≠ applied; confirm "applied" via the read-back value.
+- MAINTENANCE/reboot produces **no `0x0C` and no distinct reply** (telemetry just
+  continues, and the socket did not drop within the capture), so a reboot has
+  **no protocol-level confirmation**.
+- One unit / one firmware; only 4-byte scalar values and the two blob widths
+  were observed.
 
 ### Safety
 
