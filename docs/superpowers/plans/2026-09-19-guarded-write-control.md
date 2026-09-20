@@ -383,6 +383,7 @@ Create `tests/test_control_gate.py`:
 
 ```python
 import unittest
+from nautel_bridge import FrameReader, MSG_SET
 from nautel_control import Control, RISK_BENIGN
 
 
@@ -451,8 +452,15 @@ class TestPrepare(unittest.TestCase):
         ctl, rec = make()
         out = ctl.prepare({"target": "ex", "value": -1000})
         self.assertEqual(out["kind"], "scalar")
-        self.assertIn("18fcffff", out["frame_hex"])
         self.assertEqual(out["risk"], RISK_BENIGN)
+        self.assertIn("-1000", out["decoded"])
+        # frame_hex is the escaped wire frame (0xff -> fd 02); decode it to
+        # check the value rather than substring-matching unescaped bytes.
+        frame = bytes.fromhex(out["frame_hex"])
+        (msg_type, payload), = FrameReader().feed(frame)
+        self.assertEqual(msg_type, MSG_SET)
+        # payload = channelID(4 le) + valuelen(2 le) + value(4)
+        self.assertEqual(payload[-4:], bytes.fromhex("18fcffff"))
 
 
 class TestCommit(unittest.TestCase):
