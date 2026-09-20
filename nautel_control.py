@@ -4,7 +4,10 @@ This module is imported only when control is enabled against a live source.
 It never opens a socket itself; it builds frames and validates writes.
 See docs/superpowers/specs/2026-09-19-guarded-write-control-design.md.
 """
+import datetime
+import json
 import struct
+import sys
 
 from nautel_bridge import encode, MSG_SET, MSG_MAINT
 
@@ -62,3 +65,22 @@ ALLOWLIST = {
     #     "confirmable": True,
     # },
 }
+
+
+class AuditLog:
+    """Append-only JSONL record of every write attempt (spec §8)."""
+
+    def __init__(self, path, echo=True):
+        self.path = path
+        self.echo = echo
+
+    def write(self, event):
+        record = dict(event)
+        record["ts"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        line = json.dumps(record, default=str)
+        if self.path:
+            with open(self.path, "a") as fh:
+                fh.write(line + "\n")
+                fh.flush()
+        if self.echo:
+            print("AUDIT " + line, file=sys.stderr)
