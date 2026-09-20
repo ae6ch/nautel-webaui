@@ -92,7 +92,8 @@ class Control:
     """Server-side write gate: allowlist + dry-run + confirm + audit (spec §5.1)."""
 
     def __init__(self, spec, send, notify, audit, allowlist=ALLOWLIST,
-                 dry_run=True, expiry=30.0, clock=time.monotonic):
+                 dry_run=True, expiry=30.0, clock=time.monotonic,
+                 confirm_timeout=10.0):
         self.spec = spec
         self._send = send
         self._notify = notify
@@ -101,6 +102,7 @@ class Control:
         self.dry_run = dry_run
         self.expiry = expiry
         self._clock = clock
+        self.confirm_timeout = confirm_timeout
         self._pending_prepared = {}   # request_id -> prepared dict + meta
         self._pending_confirm = {}    # request_id -> {channel_id, readback_key, ...}
 
@@ -205,6 +207,40 @@ class Control:
                 "committed": True, "frame_hex": meta["frame"].hex(),
                 "awaiting_confirmation": bool(meta["confirmable"])}
 
-    # register_pending / note_ack / note_value / expire are added in Task 5.
+    # ---- confirmation watcher (0x0C receipt + read-back) -------------------
     def register_pending(self, request_id, channel_id, readback_key):
-        pass  # replaced in Task 5
+        self._pending_confirm[request_id] = {
+            "channel_id": channel_id, "readback_key": readback_key,
+            "acked": False, "sent_at": self._clock(),
+        }
+
+    def _emit(self, request_id, state, detail):
+        self._audit.write({"event": state, "request_id": request_id,
+                           "detail": detail})
+        self._notify({"op": "confirmation", "request_id": request_id,
+                      "state": state, "detail": detail})
+
+    def note_ack(self, channel_id):
+        for rid, p in self._pending_confirm.items():
+            if p["channel_id"] == channel_id and not p["acked"]:
+                p["acked"] = True
+                self._emit(rid, "received", f"0x0C ack for 0x{channel_id:08x}")
+                return
+
+    def note_value(self, key, value):
+        for rid, p in list(self._pending_confirm.items()):
+            if p["readback_key"] == key:
+                del self._pending_confirm[rid]
+                self._emit(rid, "applied", f"read-back {key}={value}")
+                return
+
+    def expire(self, now=None):
+        now = self._clock() if now is None else now
+        for rid, p in list(self._pending_confirm.items()):
+            if now - p["sent_at"] > self.confirm_timeout:
+                del self._pending_confirm[rid]
+                self._emit(rid, "timeout",
+                           f"no confirmation in {self.confirm_timeout}s (UNCONFIRMED)")
+        for rid, m in list(self._pending_prepared.items()):
+            if now > m["expires_at"]:
+                del self._pending_prepared[rid]
