@@ -149,6 +149,47 @@
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint);
          display: inline-block; margin-right: 6px; }
   .dot.live { background: var(--ok); }
+
+  /* ---- control panel (hidden unless the server reports control enabled) -- */
+  #control-panel {
+    border-top: 1px solid var(--line); background: var(--panel);
+    padding: 10px 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  #control-banner {
+    padding: 6px 12px; border-radius: 8px; font-weight: 600; font-size: 12px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
+  }
+  #control-banner label { display: inline-flex; align-items: center; gap: 6px;
+    font-weight: 500; cursor: pointer; }
+  #control-banner.ok { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
+  #control-banner.danger { background: color-mix(in srgb, var(--bad) 20%, transparent); color: var(--bad); }
+  #control-actions, #control-scalars { display: flex; flex-wrap: wrap; gap: 8px; }
+  #control-actions button, #control-scalars button {
+    font: inherit; font-weight: 600; padding: 7px 16px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--panel2); color: var(--fg); cursor: pointer;
+  }
+  #control-scalars > div { display: flex; gap: 6px; align-items: center; }
+  #control-scalars input { width: 90px; padding: 5px 8px; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--panel2); color: var(--fg); }
+  #control-log { max-height: 140px; overflow-y: auto; font-size: 12px; color: var(--dim); }
+  #control-log div { padding: 2px 0; }
+  #control-log div.ok { color: var(--ok); }
+  #control-log div.warn { color: var(--warn); }
+  #control-modal {
+    position: fixed; inset: 0; z-index: 20;
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    box-shadow: 0 8px 30px color-mix(in srgb, #000 45%, transparent);
+    padding: 18px; width: min(360px, calc(100% - 28px));
+    margin: auto; height: max-content;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  #control-modal-body { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+  #control-modal-body div { word-break: break-all; }
+  #control-token { padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--panel2); color: var(--fg); font: inherit; }
+  #control-modal button { font: inherit; font-weight: 600; padding: 7px 16px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--panel2); color: var(--fg); cursor: pointer; }
+  #control-modal button:disabled { cursor: not-allowed; color: var(--faint); }
 </style>
 
 <button id="theme" type="button" title="Toggle light / dark" aria-label="Toggle light or dark theme">
@@ -249,6 +290,19 @@
   <button disabled title="Read-only: the write encoding is not yet known">Reset</button>
   <span class="note"><span class="dot" id="dot"></span><span id="conn">connecting…</span> · read-only</span>
 </footer>
+
+<div id="control-panel" hidden>
+  <div id="control-banner"></div>
+  <div id="control-actions"></div>
+  <div id="control-scalars"></div>
+  <div id="control-log"></div>
+</div>
+<div id="control-modal" hidden>
+  <div id="control-modal-body"></div>
+  <input id="control-token" placeholder="type token to confirm" />
+  <button id="control-confirm" disabled>Confirm</button>
+  <button id="control-cancel">Cancel</button>
+</div>
 
 <script>
 /* Theme: use the saved choice, else follow the OS. Always set data-theme
@@ -574,6 +628,140 @@ function el(tag, cls, text) {
   return n;
 }
 
+/* ---- guarded control (only visible when the server reports it enabled) -
+   NOTE: this page's WebSocket variable is named `socket` (see connect()
+   below), not `ws` as in the task brief — sendOp() and friends are adapted
+   to use `socket`. */
+let controlDryRun = true, pendingPrepared = null, armTimer = null;
+
+function sendOp(obj) { socket.send(JSON.stringify(obj)); }
+
+// Call on socket open:
+function requestControlStatus() { sendOp({op: "control_status"}); }
+
+// Routed from inside socket.onmessage, before the existing value-dispatch:
+function handleControlMessage(m) {
+  if (m.op === "control_status") {
+    document.getElementById("control-panel").hidden = !m.enabled;
+    if (!m.enabled) return true;
+    controlDryRun = m.dry_run;
+    renderBanner(m);
+    renderActions(m.actions || []);
+    renderScalars(m.scalars || []);
+    return true;
+  }
+  if (m.op === "prepared") { onPrepared(m); return true; }
+  if (m.op === "commit_result") { logLine(m.dry_run
+      ? "DRY-RUN — would have sent " + m.frame_hex : "sent " + m.frame_hex);
+      return true; }
+  if (m.op === "confirmation") { onConfirmation(m); return true; }
+  return false;   // not a control message; let existing handling run
+}
+
+function renderBanner(m) {
+  const b = document.getElementById("control-banner");
+  b.replaceChildren();
+  const status = document.createElement("span");
+  status.textContent = controlDryRun
+    ? "DRY-RUN: no frames are sent"
+    : "LIVE WRITES — " + (m.note || "");
+  b.appendChild(status);
+  b.className = controlDryRun ? "ok" : "danger";
+  // dry-run toggle (checked = dry-run ON = safe; unchecking arms live writes)
+  const toggle = document.createElement("label");
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.checked = controlDryRun;
+  cb.onchange = () => sendOp({op: "set_dry_run", value: cb.checked});
+  toggle.appendChild(cb);
+  toggle.appendChild(document.createTextNode(" Dry-run (no frames sent)"));
+  b.appendChild(toggle);
+}
+
+function renderActions(actions) {
+  const host = document.getElementById("control-actions");
+  host.innerHTML = "";
+  actions.forEach(a => {
+    const btn = document.createElement("button");
+    btn.textContent = a.label;
+    btn.onclick = () => sendOp({op: "prepare", action: a.key});
+    host.appendChild(btn);
+  });
+}
+
+function renderScalars(scalars) {
+  const host = document.getElementById("control-scalars");
+  host.innerHTML = "";                 // empty in v1 -> nothing rendered
+  scalars.forEach(s => {
+    const wrap = document.createElement("div");
+    const input = document.createElement("input");
+    input.type = "number"; input.min = s.min; input.max = s.max;
+    const btn = document.createElement("button");
+    btn.textContent = s.label;
+    btn.onclick = () => sendOp({op: "prepare", target: s.key,
+                                value: Number(input.value)});
+    wrap.appendChild(input); wrap.appendChild(btn); host.appendChild(wrap);
+  });
+}
+
+function onPrepared(m) {
+  if (m.error) { logLine("rejected: " + m.error); return; }
+  pendingPrepared = m;
+  if (m.risk === "high") {             // typed-token modal (reboot)
+    const body = document.getElementById("control-modal-body");
+    body.replaceChildren();            // safe: build nodes, no innerHTML injection
+    const line = (t) => { const d = document.createElement("div");
+                          d.textContent = t; body.appendChild(d); };
+    line(m.decoded);
+    line("frame: " + m.frame_hex);
+    if (!m.confirmable) line("No confirmation available; observe the unit.");
+    document.getElementById("control-token").value = "";
+    document.getElementById("control-confirm").disabled = true;
+    document.getElementById("control-modal").hidden = false;
+  } else {                             // benign scalar: arm -> fire
+    armFire(m);
+  }
+}
+
+document.getElementById("control-token").oninput = (e) => {
+  document.getElementById("control-confirm").disabled =
+    (e.target.value !== "REBOOT");    // exact token; server re-checks anyway
+};
+document.getElementById("control-confirm").onclick = () => {
+  sendOp({op: "commit", request_id: pendingPrepared.request_id,
+          token: document.getElementById("control-token").value});
+  document.getElementById("control-modal").hidden = true;
+};
+document.getElementById("control-cancel").onclick = () => {
+  document.getElementById("control-modal").hidden = true;
+  pendingPrepared = null;
+};
+
+function armFire(m) {
+  clearTimeout(armTimer);
+  logLine("ARMED " + m.decoded + " (" + m.frame_hex + ") — click again within 7s");
+  const fire = () => { sendOp({op: "commit", request_id: m.request_id,
+                               token: m.request_id}); cleanup(); };
+  const cleanup = () => { clearTimeout(armTimer);
+                          document.getElementById("control-scalars")
+                            .removeEventListener("click", fire, true); };
+  document.getElementById("control-scalars").addEventListener("click", fire,
+                                                              {once: true, capture: true});
+  armTimer = setTimeout(() => { cleanup(); logLine("disarmed"); }, 7000);
+}
+
+function onConfirmation(m) {
+  const style = m.state === "timeout" ? "warn"
+              : (m.state === "applied" || m.state === "received") ? "ok" : "warn";
+  logLine("[" + m.state + "] " + (m.detail || ""), style);
+}
+
+function logLine(text, style) {
+  const el = document.createElement("div");
+  el.textContent = text; if (style) el.className = style;
+  document.getElementById("control-log").appendChild(el);
+}
+
 let socket, queued = false;
 function connect() {
   socket = new WebSocket(`ws://${location.host}/ws`);
@@ -581,6 +769,7 @@ function connect() {
     $('conn').textContent = 'live';
     $('dot').classList.add('live');
     socket.send(JSON.stringify({op: 'subscribe', keys: [...channels.keys()]}));
+    requestControlStatus();
   };
   socket.onclose = () => {
     $('conn').textContent = 'disconnected — retrying';
@@ -589,6 +778,7 @@ function connect() {
   };
   socket.onmessage = ev => {
     const msg = JSON.parse(ev.data);
+    if (handleControlMessage(msg)) return;
     if (msg.a) arrays.set(msg.k, {values: msg.a, meta: msg.m || {}});
     else if (msg.s !== undefined) texts.set(msg.k, msg.s);
     else { latest.set(msg.k, {v: msg.v, t: msg.t}); updateRail(msg.k); }
