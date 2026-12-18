@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out the pull request merge commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # Do not leave the job's GITHUB_TOKEN in .git/config for the rest of
           # the job. Later steps run code from the pull request head, and this
@@ -42,7 +42,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
