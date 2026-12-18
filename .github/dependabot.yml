@@ -1,0 +1,23 @@
+version: 2
+
+# Only GitHub Actions has a manifest here. The Python code is stdlib-only and the repo
+# has no requirements/pyproject file, so there is no `pip` ecosystem to update. If a
+# dependency file is ever added, add a matching `package-ecosystem` block.
+#
+# Note: Dependabot does not see the `ruff==...` pin inside pr-checks.yml (it is a `run:`
+# step, not a manifest), so bump that by hand.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+    labels:
+      - dependencies
+    groups:
+      actions:
+        patterns:
+          - "*"
